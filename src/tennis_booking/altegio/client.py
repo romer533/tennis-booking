@@ -376,6 +376,8 @@ class AltegioClient:
         content_type = response.headers.get("content-type", "")
         is_json = "application/json" in content_type.lower()
 
+        _raise_if_rate_limited(response)
+
         if _is_cloudflare_challenge(response, status=status, content_type=content_type):
             _log_cloudflare_challenge(response, content_type=content_type)
             raise AltegioTransportError("cloudflare_challenge")
@@ -569,6 +571,8 @@ class AltegioClient:
         content_type = response.headers.get("content-type", "")
         is_json = "application/json" in content_type.lower()
 
+        _raise_if_rate_limited(response)
+
         if _is_cloudflare_challenge(response, status=status, content_type=content_type):
             _log_cloudflare_challenge(response, content_type=content_type)
             raise AltegioTransportError("cloudflare_challenge")
@@ -647,6 +651,8 @@ class AltegioClient:
 
         content_type = response.headers.get("content-type", "")
         is_json = "application/json" in content_type.lower()
+
+        _raise_if_rate_limited(response)
 
         if _is_cloudflare_challenge(response, status=status, content_type=content_type):
             _log_cloudflare_challenge(response, content_type=content_type)
@@ -829,6 +835,8 @@ class AltegioClient:
         content_type = response.headers.get("content-type", "")
         is_json = "application/json" in content_type.lower()
 
+        _raise_if_rate_limited(response)
+
         if 200 <= status < 300:
             if not is_json:
                 raise AltegioTransportError(
@@ -877,6 +885,43 @@ class AltegioClient:
 
         # 1xx / 3xx — unexpected, treat as transport.
         raise AltegioTransportError(f"unexpected status {status}")
+
+
+def _raise_if_rate_limited(response: httpx.Response) -> None:
+    """HTTP 429 (Cloudflare error 1015) → retryable transport error.
+
+    The request was rejected at the edge and never reached Altegio, so retrying
+    cannot duplicate a booking. Treating it as a business error used to end the
+    whole attempt (incidents 30.11 - 12.12).
+    """
+    if response.status_code != 429:
+        return
+    retry_after_s = _parse_retry_after_s(response)
+    _logger.warning(
+        "altegio_rate_limited retry_after_s=%r cf_ray=%r",
+        retry_after_s,
+        response.headers.get("cf-ray"),
+    )
+    raise AltegioTransportError("rate_limited", retry_after_s=retry_after_s)
+
+
+def _parse_retry_after_s(response: httpx.Response) -> float | None:
+    """`Retry-After` header, else the `retry_after` field of Cloudflare's JSON body."""
+    candidates: list[Any] = [response.headers.get("retry-after")]
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        candidates.append(body.get("retry_after"))
+    for raw in candidates:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= value < float("inf"):
+            return value
+    return None
 
 
 _CLOUDFLARE_BODY_MARKERS: tuple[str, ...] = (
@@ -932,6 +977,8 @@ _TEXT_CODE_MAPPING: tuple[tuple[str, str], ...] = (
     # кейса (slot ещё не открыт). Маппится в тот же business code,
     # т.к. семантика идентична — engine ретраит его как not_open.
     ("no staff members available for booking", "service_not_available"),
+    # incidents 25.11 - 29.11: third wording of the same "not open yet" case.
+    ("no team members available for booking", "service_not_available"),
     ("unauthorized", "unauthorized"),
 )
 

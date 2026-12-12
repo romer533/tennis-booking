@@ -9,7 +9,11 @@
 """
 from __future__ import annotations
 
-__all__ = ["CONFIG_ERROR_CODES", "NOT_OPEN_CODES", "SLOT_TAKEN_CODES"]
+__all__ = ["CONFIG_ERROR_CODES", "EDGE_REJECTED_CAUSES", "NOT_OPEN_CODES", "SLOT_TAKEN_CODES"]
+
+# Transport causes meaning the CDN edge rejected the request: it never reached
+# Altegio, so no booking can have been created.
+EDGE_REJECTED_CAUSES: frozenset[str] = frozenset({"cloudflare_challenge", "rate_limited"})
 
 # "Слот ещё не открыт на бронирование" → engine ретраит каждые not_open_retry_ms
 # до not_open_deadline_s после T−0; затем (если задан grace_polling) переходит

@@ -18,6 +18,7 @@ from tennis_booking.engine.attempt import (
     AttemptResult,
     BookingAttempt,
 )
+from tennis_booking.engine.claim import SlotClaim
 from tennis_booking.engine.poll import PollAttempt, PollConfigData
 from tennis_booking.engine.poll_cache import PollResultCache
 from tennis_booking.obs.telegram import TelegramNotifier, disabled_notifier
@@ -343,6 +344,8 @@ class SchedulerLoop:
         # same (booking, slot) coordinate via this — first to fire calls .set(),
         # the other observes and bails out before duplicating the booking.
         self._won_events: dict[tuple[str, str, int, int], asyncio.Event] = {}
+        # Same key as `_won_events`: held while any of those tasks is firing.
+        self._fire_locks: dict[tuple[str, str, int, int], asyncio.Lock] = {}
         self._stop_event = asyncio.Event()
         self._stopped = False
 
@@ -359,6 +362,16 @@ class SchedulerLoop:
             evt = asyncio.Event()
             self._won_events[key] = evt
         return evt
+
+    def _fire_lock_for(
+        self,
+        booking_name: str,
+        slot_dt_local: datetime,
+        court_ids: tuple[int, ...],
+        service_id: int,
+    ) -> asyncio.Lock:
+        key = (booking_name, slot_dt_local.isoformat(), hash(court_ids), service_id)
+        return self._fire_locks.setdefault(key, asyncio.Lock())
 
     # --- public API -----------------------------------------------------
 
@@ -575,6 +588,11 @@ class SchedulerLoop:
             booking.name, candidate_slot, booking.court_ids, booking.service_id
         )
         if win_key in self._scheduled:
+            return
+
+        # Likewise when the regular poll for this very slot is still alive
+        # (daily recompute in a long-running process).
+        if self._poll_already_watching(booking, candidate_slot):
             return
 
         sa = ScheduledAttempt(
@@ -928,7 +946,29 @@ class SchedulerLoop:
                 min_lead_s=min_lead_s,
             )
             return
+        if self._poll_already_watching(booking, scheduled.slot_dt_local):
+            # The regular poll already watches this slot until it starts; a
+            # second poller only doubled the requests and the notifications.
+            log.info("post_window_poll_skipped", reason="poll_already_running")
+            return
         self._spawn_post_window_poll_task(scheduled)
+
+    def _poll_already_watching(self, booking: ResolvedBooking, slot_dt_local: datetime) -> bool:
+        """True if the regular poll for this slot is alive AND past its start time."""
+        if booking.poll is None:
+            return False
+        key = _scheduled_key(
+            booking.name,
+            slot_dt_local,
+            booking.court_ids,
+            booking.service_id,
+            suffix=_POLL_KEY_SUFFIX,
+        )
+        task = self._scheduled.get(key)
+        if task is None or task.done():
+            return False
+        starts_at = slot_dt_local - timedelta(days=booking.poll.start_offset_days)
+        return starts_at <= self._clock.now_utc()
 
     def _spawn_post_window_poll_task(self, sa: ScheduledAttempt) -> None:
         key = _scheduled_key(
@@ -1098,6 +1138,7 @@ class SchedulerLoop:
             return
         evt_key = (booking_name, slot_dt_local.isoformat(), hash(court_ids), service_id)
         self._won_events.pop(evt_key, None)
+        self._fire_locks.pop(evt_key, None)
 
     async def _pre_attempt_ntp_check(self, log: Any) -> None:
         try:
@@ -1131,6 +1172,12 @@ class SchedulerLoop:
 
     def _build_attempt_config(self, scheduled: ScheduledAttempt) -> AttemptConfig:
         booking = scheduled.booking
+        occurrence = (
+            booking.name,
+            scheduled.slot_dt_local,
+            booking.court_ids,
+            booking.service_id,
+        )
         # Per-booking override wins; otherwise app default (env-driven).
         effective_min_lead = (
             booking.min_lead_time_hours
@@ -1148,6 +1195,11 @@ class SchedulerLoop:
             min_lead_time_hours=effective_min_lead,
             pool_key=booking.pool_name,
             max_parallel_shots=booking.max_parallel_shots,
+            grace_polling=booking.grace_polling,
+            claim=SlotClaim(
+                won=self._won_event_for(*occurrence),
+                lock=self._fire_lock_for(*occurrence),
+            ),
         )
 
     # --- timing helpers -------------------------------------------------
