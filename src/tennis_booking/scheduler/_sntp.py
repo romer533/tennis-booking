@@ -88,7 +88,7 @@ class SntpClient:
         try:
             transport, _protocol = await loop.create_datagram_endpoint(
                 lambda: _SntpProtocol(waiter),
-                remote_addr=(sockaddr[0], _NTP_PORT),
+                remote_addr=(str(sockaddr[0]), _NTP_PORT),
                 family=family,
             )
         except OSError as exc:
