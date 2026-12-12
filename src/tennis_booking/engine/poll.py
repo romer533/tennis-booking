@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -28,7 +29,7 @@ from tennis_booking.persistence import BookedSlot, BookingStore
 from tennis_booking.persistence.models import SCHEMA_VERSION
 
 from .attempt import AttemptConfig, AttemptResult, AttemptStatus
-from .codes import CONFIG_ERROR_CODES, SLOT_TAKEN_CODES
+from .codes import CONFIG_ERROR_CODES, EDGE_REJECTED_CAUSES, SLOT_TAKEN_CODES
 from .poll_cache import PollResultCache
 
 __all__ = ["PollAttempt", "PollConfigData"]
@@ -170,6 +171,9 @@ class PollAttempt:
         # if a third caller appears.
         self._rng: random.Random = rng if rng is not None else random.SystemRandom()
         self._used = False
+        self._fired_on_slots: list[TimeSlot] | None = None
+        # Set once any shot's response was lost: that booking may exist.
+        self._shot_response_lost = False
         self._attempt_id = uuid.uuid4().hex
         log_bindings: dict[str, object] = {
             "attempt_id": self._attempt_id,
@@ -324,43 +328,69 @@ class PollAttempt:
                 await self._sleep_interval()
                 continue
 
+            # The cache hands the same list to every tick until it expires. We
+            # already acted on this answer — wait for a fresh one.
+            if self._cache is not None and slots is self._fired_on_slots:
+                self._log.info("poll_tick", bookable=True, stale_already_fired=True)
+                await self._sleep_interval()
+                continue
+
+            claim = self._config.claim
+            if claim is not None and claim.lock.locked():
+                self._log.info("poll_skipped_sibling_firing")
+                await self._sleep_interval()
+                continue
+
             self._log.info("poll_detected_bookable", matched_count=len(bookable))
 
-            # Claim fire exclusivity before POST. If we lose with an explicit
-            # business code (slot_taken / unknown_code fallback), clear so that
-            # the window-sibling (if still live) can still fire.
-            self._won_event.set()
+            async with claim.lock if claim is not None else nullcontext():
+                # A sibling may have booked while we were awaiting the search.
+                if self._won_event.is_set():
+                    continue
 
-            result = await self._fire_shots(start_mono=start_mono)
-            if result.status == "won":
-                return result
+                # Claim fire exclusivity before POST. If we lose with an explicit
+                # business code (slot_taken / unknown_code fallback), clear so
+                # that the window-sibling (if still live) can still fire.
+                self._won_event.set()
 
-            if result.status == "error":
-                return result
+                result = await self._fire_shots(start_mono=start_mono)
+                if result.status == "won":
+                    return result
 
-            # Only clear on business-class loss with no transport uncertainty.
-            # Transport / timeout loss → request reached server, response lost:
-            # booking may have actually been created. Leaving the event set
-            # prevents the window-sibling from firing a duplicate POST.
-            if (
-                result.status == "lost"
-                and result.business_code is not None
-                and result.transport_cause is None
-            ):
-                self._won_event.clear()
-                self._log.info(
-                    "poll_fire_miss_continuing",
-                    status=result.status,
-                    business_code=result.business_code,
-                    transport_cause=result.transport_cause,
+                if result.status == "error":
+                    return result
+
+                # Clear on a business-class loss, or when the edge rejected the
+                # request (it never reached Altegio). Any other transport loss
+                # may hide a created booking: keep the event set so nobody fires
+                # a duplicate POST.
+                edge_rejected = (
+                    result.transport_cause in EDGE_REJECTED_CAUSES and not self._shot_response_lost
                 )
-            else:
-                self._log.info(
-                    "poll_fire_uncertain_keeping_claim",
-                    status=result.status,
-                    business_code=result.business_code,
-                    transport_cause=result.transport_cause,
-                )
+                if (
+                    result.status == "lost"
+                    and not self._shot_response_lost
+                    and (
+                        edge_rejected
+                        or (result.business_code is not None and result.transport_cause is None)
+                    )
+                ):
+                    self._won_event.clear()
+                    if not edge_rejected:
+                        self._fired_on_slots = slots
+                    self._log.info(
+                        "poll_fire_miss_continuing",
+                        status=result.status,
+                        business_code=result.business_code,
+                        transport_cause=result.transport_cause,
+                    )
+                else:
+                    self._log.info(
+                        "poll_fire_uncertain_keeping_claim",
+                        status=result.status,
+                        business_code=result.business_code,
+                        transport_cause=result.transport_cause,
+                    )
             await self._sleep_interval()
 
     async def _sleep_interval(self) -> None:
@@ -696,6 +726,8 @@ class PollAttempt:
                             status="transport",
                             cause=exc.cause,
                         )
+                        if exc.cause not in EDGE_REJECTED_CAUSES:
+                            self._shot_response_lost = True
                         if transport_cause_seen is None:
                             transport_cause_seen = exc.cause
                         continue
@@ -708,6 +740,7 @@ class PollAttempt:
                         exc_type=type(exc).__name__,
                         error=str(exc),
                     )
+                    self._shot_response_lost = True
                     if transport_cause_seen is None:
                         transport_cause_seen = type(exc).__name__
 
@@ -952,7 +985,13 @@ class PollAttempt:
                 duration_ms=result.duration_ms,
                 shots_fired=result.shots_fired,
             )
-        elif result.status == "lost" and result.business_code != "won_by_sibling":
+        elif (
+            result.status == "lost"
+            # Nothing was lost: a sibling won, no shot was fired, or the edge
+            # rejected it and we will simply try again.
+            and result.business_code not in ("won_by_sibling", "no_bookable_at_fire")
+            and result.transport_cause not in EDGE_REJECTED_CAUSES
+        ):
             text = format_lost_message(
                 slot_dt_local=self._config.slot_dt_local,
                 profile_name=self._config.profile_name,

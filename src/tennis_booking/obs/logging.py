@@ -33,8 +33,12 @@ LOG_BACKUP_COUNT = 14  # → service.log.1 .. service.log.14; older deleted by h
 _BEARER_RE = re.compile(r"(Bearer\s+)([^\s'\"]+)", re.IGNORECASE)
 
 
+# httpx logs every request URL at INFO; the Telegram Bot API puts the token in the path.
+_TELEGRAM_TOKEN_RE = re.compile(r"(api\.telegram\.org/bot)[^/\s'\"]+", re.IGNORECASE)
+
+
 class _BearerRedactFilter(logging.Filter):
-    """Strips Bearer tokens from any formatted log record. Safety net."""
+    """Strips Bearer and Telegram bot tokens from any formatted log record."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -42,6 +46,7 @@ class _BearerRedactFilter(logging.Filter):
         except Exception:  # noqa: BLE001 — never break logging on format bugs
             return True
         redacted = _BEARER_RE.sub(r"\1***", msg)
+        redacted = _TELEGRAM_TOKEN_RE.sub(r"\1***", redacted)
         if redacted != msg:
             record.msg = redacted
             record.args = None

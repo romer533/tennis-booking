@@ -22,6 +22,8 @@ class AltegioBusinessError(AltegioError):
 class AltegioTransportError(AltegioError):
     """5xx, network error, timeout, malformed transport. Engine может ретраить."""
 
-    def __init__(self, cause: str) -> None:
+    def __init__(self, cause: str, retry_after_s: float | None = None) -> None:
         super().__init__(f"transport error: {cause}")
         self.cause = cause
+        # Set only for rate limiting, when the server says how long to wait.
+        self.retry_after_s = retry_after_s

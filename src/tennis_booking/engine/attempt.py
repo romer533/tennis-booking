@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import random
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 import structlog
 
@@ -29,7 +30,8 @@ from tennis_booking.obs.telegram import (
 from tennis_booking.persistence import BookedSlot, BookingStore
 from tennis_booking.persistence.models import PROFILE_NAME_RE, SCHEMA_VERSION
 
-from .codes import CONFIG_ERROR_CODES, NOT_OPEN_CODES, SLOT_TAKEN_CODES
+from .claim import SlotClaim
+from .codes import CONFIG_ERROR_CODES, EDGE_REJECTED_CAUSES, NOT_OPEN_CODES, SLOT_TAKEN_CODES
 
 __all__ = [
     "AttemptConfig",
@@ -67,6 +69,10 @@ _OTHER_TRANSPORT_BACKOFF_CAP_MS = 500
 # the per-shot timeout floor would just bounce immediately. Mark as final timeout.
 _RETRY_DEADLINE_MIN_MARGIN_S = 0.1
 _CLOUDFLARE_TRANSPORT_CAUSE = "cloudflare_challenge"
+_RATE_LIMITED_TRANSPORT_CAUSE = "rate_limited"
+# Used when a 429 carries no Retry-After.
+_RATE_LIMIT_BACKOFF_INITIAL_MS = 1000
+_RATE_LIMIT_BACKOFF_CAP_MS = 4000
 
 
 def _exponential_backoff_ms(retry_count: int, initial_ms: int, cap_ms: int) -> int:
@@ -94,6 +100,11 @@ class AttemptConfig:
     email: str | None = None
     parallel_shots: int = 2
     not_open_retry_ms: int = 100
+    # Each shot retries every not_open_retry_ms for the first `burst` answers,
+    # then every `slow` ms. A flat 100ms earned a Cloudflare 429 after ~33
+    # requests in 3s (two attempts in parallel).
+    not_open_burst_retries: int = 6
+    not_open_slow_retry_ms: int = 700
     not_open_deadline_s: float = 5.0
     global_deadline_s: float = 10.0
     prearm_lead_s: float = 30.0
@@ -114,6 +125,8 @@ class AttemptConfig:
     # Defensive measure against Cloudflare's per-IP rate-rule (~30 RPS) that
     # blocks ~75% of POSTs in a 11-attempt × 7-court burst.
     max_parallel_shots: int | None = None
+    # Coordination with the other tasks hunting the same slot. None in unit tests.
+    claim: SlotClaim | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.slot_dt_local.tzinfo is None:
@@ -253,6 +266,9 @@ class BookingAttempt:
         # only on the chosen subset and never spills onto unselected courts.
         self._active_court_ids: tuple[int, ...] = config.court_ids
         self._used = False
+        self._grace_pending: dict[str, Any] | None = None
+        # Set once any shot's response was lost: that booking may exist.
+        self._shot_response_lost = False
         self._attempt_id = uuid.uuid4().hex
         log_bindings: dict[str, object] = {
             "attempt_id": self._attempt_id,
@@ -312,13 +328,58 @@ class BookingAttempt:
         fired_at_utc = self._clock.now_utc()
         self._log.info("fire_at", fired_at_utc=fired_at_utc.isoformat())
 
-        return await self._fire_and_retry(
+        async def _fire() -> AttemptResult:
+            return await self._fire_and_retry(
+                fired_at_utc=fired_at_utc,
+                start_mono=start_mono,
+                window_at_mono=window_at_mono,
+                not_open_deadline_mono=not_open_deadline_mono,
+                deadline_at_mono=deadline_at_mono,
+                prearm_ok=prearm_ok,
+            )
+
+        claim = self._config.claim
+        if claim is None:
+            result = await _fire()
+        else:
+            async with claim.lock:
+                if claim.won.is_set():
+                    return self._sibling_won_result(
+                        fired_at_utc=fired_at_utc,
+                        start_mono=start_mono,
+                        prearm_ok=prearm_ok,
+                        shots_fired=0,
+                    )
+                result = await _fire()
+                if result.status == "won":
+                    claim.won.set()
+
+        # Grace runs outside the lock so the poll can fire between its ticks.
+        if self._grace_pending is not None:
+            grace_args, self._grace_pending = self._grace_pending, None
+            return await self._grace_phase(**grace_args)
+        return result
+
+    def _sibling_won_result(
+        self,
+        *,
+        fired_at_utc: datetime,
+        start_mono: float,
+        prearm_ok: bool,
+        shots_fired: int,
+    ) -> AttemptResult:
+        self._log.info("result", status="lost", code="won_by_sibling")
+        return self._make_result(
+            status="lost",
+            booking=None,
+            duplicates=(),
             fired_at_utc=fired_at_utc,
+            response_at_utc=None,
             start_mono=start_mono,
-            window_at_mono=window_at_mono,
-            not_open_deadline_mono=not_open_deadline_mono,
-            deadline_at_mono=deadline_at_mono,
+            business_code="won_by_sibling",
+            transport_cause=None,
             prearm_ok=prearm_ok,
+            shots_fired=shots_fired,
         )
 
     # --- phases ---------------------------------------------------------
@@ -417,6 +478,8 @@ class BookingAttempt:
         # don't keep slamming Cloudflare with immediate retries during a CF
         # rate-rule block. Index = same `idx` used everywhere below.
         retry_count_by_idx: dict[int, int] = {}
+        not_open_count_by_idx: dict[int, int] = {}
+        retry_after_by_idx: dict[int, float | None] = {}
         # Persist last transport cause across batches so a final no_pending
         # timeout (e.g. all retries skipped near deadline) still carries the
         # diagnostic cause for observability instead of bare None.
@@ -534,6 +597,9 @@ class BookingAttempt:
                             cause=exc.cause,
                         )
                         transport_retry_idx_causes.append((idx, exc.cause))
+                        if exc.cause not in EDGE_REJECTED_CAUSES:
+                            self._shot_response_lost = True
+                        retry_after_by_idx[idx] = exc.retry_after_s
                         if transport_cause_seen is None:
                             transport_cause_seen = exc.cause
                         last_transport_cause = exc.cause
@@ -553,6 +619,7 @@ class BookingAttempt:
                         error=str(exc),
                     )
                     transport_retry_idx_causes.append((idx, type(exc).__name__))
+                    self._shot_response_lost = True
                     if transport_cause_seen is None:
                         transport_cause_seen = type(exc).__name__
                     last_transport_cause = type(exc).__name__
@@ -658,11 +725,8 @@ class BookingAttempt:
                         if not transport_retry_idx_causes and not pending:
                             await self._cancel_all(pending)
                             if self._config.grace_polling is not None:
-                                grace_deadline_mono = (
-                                    window_at_mono + self._config.grace_polling.period_s
-                                )
-                                return await self._grace_phase(
-                                    grace_deadline_at_mono=grace_deadline_mono,
+                                return self._defer_to_grace(
+                                    window_at_mono=window_at_mono,
                                     fired_at_utc=fired_at_utc,
                                     start_mono=start_mono,
                                     not_open_code_seen=not_open_code_seen,
@@ -696,7 +760,18 @@ class BookingAttempt:
                         )
                         not_open_retry_idxs = []
                     else:
-                        await self._clock.sleep(self._config.not_open_retry_ms / 1000.0)
+                        for idx in not_open_retry_idxs:
+                            not_open_count_by_idx[idx] = not_open_count_by_idx.get(idx, 0) + 1
+                        in_burst = (
+                            max(not_open_count_by_idx[idx] for idx in not_open_retry_idxs)
+                            <= self._config.not_open_burst_retries
+                        )
+                        delay_ms = (
+                            self._config.not_open_retry_ms
+                            if in_burst
+                            else self._config.not_open_slow_retry_ms
+                        )
+                        await self._clock.sleep(delay_ms / 1000.0)
 
                 for idx in not_open_retry_idxs:
                     task = self._spawn_shot(idx, deadline_at_mono)
@@ -708,6 +783,17 @@ class BookingAttempt:
                     now_mono = self._clock.monotonic()
                     if now_mono > deadline_at_mono:
                         await self._cancel_all(pending)
+                        if self._may_grace(transport_cause_seen):
+                            return self._defer_to_grace(
+                                window_at_mono=window_at_mono,
+                                fired_at_utc=fired_at_utc,
+                                start_mono=start_mono,
+                                not_open_code_seen=not_open_code_seen,
+                                duplicates=duplicates,
+                                response_at_utc=response_at_utc,
+                                prearm_ok=prearm_ok,
+                                shots_fired=shots_fired,
+                            )
                         self._log.info(
                             "result",
                             status="timeout",
@@ -732,7 +818,18 @@ class BookingAttempt:
                     for idx, cause in transport_retry_idx_causes:
                         retry_count_by_idx[idx] = retry_count_by_idx.get(idx, 0) + 1
                         retry_count = retry_count_by_idx[idx]
-                        if cause == _CLOUDFLARE_TRANSPORT_CAUSE:
+                        if cause == _RATE_LIMITED_TRANSPORT_CAUSE:
+                            retry_after_s = retry_after_by_idx.get(idx)
+                            delay_ms = (
+                                int(retry_after_s * 1000)
+                                if retry_after_s is not None
+                                else _exponential_backoff_ms(
+                                    retry_count,
+                                    _RATE_LIMIT_BACKOFF_INITIAL_MS,
+                                    _RATE_LIMIT_BACKOFF_CAP_MS,
+                                )
+                            )
+                        elif cause == _CLOUDFLARE_TRANSPORT_CAUSE:
                             delay_ms = _exponential_backoff_ms(
                                 retry_count,
                                 _CF_BACKOFF_INITIAL_MS,
@@ -775,6 +872,19 @@ class BookingAttempt:
                         task_idx[task] = idx
                         shots_fired += 1
 
+            # A rate limit that outlives the fire deadline must not end the hunt.
+            if self._may_grace(last_transport_cause):
+                return self._defer_to_grace(
+                    window_at_mono=window_at_mono,
+                    fired_at_utc=fired_at_utc,
+                    start_mono=start_mono,
+                    not_open_code_seen=None,
+                    duplicates=duplicates,
+                    response_at_utc=response_at_utc,
+                    prearm_ok=prearm_ok,
+                    shots_fired=shots_fired,
+                )
+
             # pending empty: all shots finished but nothing decisive — treat as timeout.
             # Carry the last-seen transport cause so the operator can tell
             # "we ran out of retry budget under CF block" from "no signal at all".
@@ -800,6 +910,52 @@ class BookingAttempt:
             await self._cancel_all(pending)
 
     # --- helpers --------------------------------------------------------
+
+    def _may_grace(self, transport_cause: str | None) -> bool:
+        return (
+            self._config.grace_polling is not None
+            and transport_cause in EDGE_REJECTED_CAUSES
+            and not self._shot_response_lost
+        )
+
+    def _defer_to_grace(
+        self,
+        *,
+        window_at_mono: float,
+        fired_at_utc: datetime,
+        start_mono: float,
+        not_open_code_seen: str | None,
+        duplicates: list[BookingResponse],
+        response_at_utc: datetime | None,
+        prearm_ok: bool,
+        shots_fired: int,
+    ) -> AttemptResult:
+        """Stash grace arguments for run(); the returned value is only a placeholder."""
+        grace = self._config.grace_polling
+        assert grace is not None
+        self._grace_pending = {
+            "grace_deadline_at_mono": window_at_mono + grace.period_s,
+            "fired_at_utc": fired_at_utc,
+            "start_mono": start_mono,
+            "not_open_code_seen": not_open_code_seen,
+            "duplicates": duplicates,
+            "response_at_utc": response_at_utc,
+            "prearm_ok": prearm_ok,
+            "shots_fired": shots_fired,
+        }
+        return self._make_result(
+            status="lost",
+            booking=None,
+            duplicates=tuple(duplicates),
+            fired_at_utc=fired_at_utc,
+            response_at_utc=response_at_utc,
+            start_mono=start_mono,
+            business_code=not_open_code_seen,
+            transport_cause=None,
+            prearm_ok=prearm_ok,
+            shots_fired=shots_fired,
+            notify=False,
+        )
 
     def _spawn_shot(self, idx: int, deadline_at_mono: float) -> asyncio.Task[BookingResponse]:
         now = self._clock.monotonic()
@@ -1068,6 +1224,19 @@ class BookingAttempt:
         while True:
             await self._clock.sleep(grace.interval_s)
 
+            claim = self._config.claim
+            if claim is not None and claim.won.is_set():
+                # While the lock is held the claim is provisional: the poll sets
+                # it before its POST and clears it again on a miss.
+                if claim.lock.locked():
+                    continue
+                return self._sibling_won_result(
+                    fired_at_utc=fired_at_utc,
+                    start_mono=start_mono,
+                    prearm_ok=prearm_ok,
+                    shots_fired=local_shots_fired,
+                )
+
             now_mono = self._clock.monotonic()
             if now_mono > grace_deadline_at_mono:
                 self._log.info("grace_period_exhausted")
@@ -1132,14 +1301,31 @@ class BookingAttempt:
                 self._log.info("grace_search_no_match", slot_count=len(slots))
                 continue
 
+            claim = self._config.claim
+            if claim is not None and claim.lock.locked():
+                self._log.info("grace_skipped_sibling_firing")
+                continue
+
             self._log.info("grace_search_match_fire")
-            fire_result = await self._fire_shots_grace(
-                fired_at_utc=fired_at_utc,
-                start_mono=start_mono,
-                duplicates=duplicates,
-                prearm_ok=prearm_ok,
-                shots_fired_so_far=local_shots_fired,
-            )
+            async with claim.lock if claim is not None else nullcontext():
+                if claim is not None and claim.won.is_set():
+                    return self._sibling_won_result(
+                        fired_at_utc=fired_at_utc,
+                        start_mono=start_mono,
+                        prearm_ok=prearm_ok,
+                        shots_fired=local_shots_fired,
+                    )
+                fire_result = await self._fire_shots_grace(
+                    fired_at_utc=fired_at_utc,
+                    start_mono=start_mono,
+                    duplicates=duplicates,
+                    prearm_ok=prearm_ok,
+                    shots_fired_so_far=local_shots_fired,
+                )
+                uncertain = fire_result.status == "lost" and self._shot_response_lost
+                if claim is not None and (fire_result.status == "won" or uncertain):
+                    # Uncertain: the response was lost, the booking may exist.
+                    claim.won.set()
             local_shots_fired = fire_result.shots_fired
             if fire_result.response_at_utc is not None:
                 local_response_at_utc = fire_result.response_at_utc
@@ -1147,6 +1333,9 @@ class BookingAttempt:
             if fire_result.status == "won":
                 return fire_result
             if fire_result.status == "error":
+                return fire_result
+            if uncertain and claim is not None:
+                self._schedule_terminal_notification(fire_result)
                 return fire_result
             # status == "lost" with all-snv OR transport-only: continue polling.
             continue
@@ -1207,7 +1396,8 @@ class BookingAttempt:
         # in a parallel local list so we can cancel them after the grace win.
         grace_dup_courts: list[int | None] = []
 
-        for idx, court_id in enumerate(self._config.court_ids):
+        court_ids = self._select_active_court_ids()
+        for idx, court_id in enumerate(court_ids):
             task = asyncio.create_task(
                 self._shot(idx, court_id, _GRACE_PER_SHOT_TIMEOUT_S),
                 name=f"grace-shot-{idx}-court-{court_id}",
@@ -1247,10 +1437,10 @@ class BookingAttempt:
                         )
                         if won_booking is None:
                             won_booking = booking
-                            won_court_id = self._config.court_ids[idx]
+                            won_court_id = court_ids[idx]
                         else:
                             duplicates.append(booking)
-                            grace_dup_courts.append(self._config.court_ids[idx])
+                            grace_dup_courts.append(court_ids[idx])
                         continue
 
                     if isinstance(exc, AltegioBusinessError):
@@ -1281,6 +1471,8 @@ class BookingAttempt:
                             status="transport",
                             cause=exc.cause,
                         )
+                        if exc.cause not in EDGE_REJECTED_CAUSES:
+                            self._shot_response_lost = True
                         if transport_cause_seen is None:
                             transport_cause_seen = exc.cause
                         continue
@@ -1288,6 +1480,7 @@ class BookingAttempt:
                     if isinstance(exc, asyncio.CancelledError):
                         continue
 
+                    self._shot_response_lost = True
                     self._log.warning(
                         "grace_response",
                         idx=idx,
@@ -1365,6 +1558,7 @@ class BookingAttempt:
                 transport_cause=transport_cause_seen,
                 prearm_ok=prearm_ok,
                 shots_fired=local_shots_fired,
+                notify=False,
             )
         finally:
             for task in pending:
@@ -1386,6 +1580,7 @@ class BookingAttempt:
         transport_cause: str | None,
         prearm_ok: bool,
         shots_fired: int,
+        notify: bool = True,
     ) -> AttemptResult:
         duration_ms = (self._clock.monotonic() - start_mono) * 1000.0
         result = AttemptResult(
@@ -1402,7 +1597,8 @@ class BookingAttempt:
             attempt_id=self._attempt_id,
             phase="window",
         )
-        self._schedule_terminal_notification(result)
+        if notify:
+            self._schedule_terminal_notification(result)
         return result
 
     async def _notify_win(
