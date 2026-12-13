@@ -363,6 +363,19 @@ class SchedulerLoop:
             self._won_events[key] = evt
         return evt
 
+    def _slot_taken_care_of(
+        self,
+        booking_name: str,
+        slot_dt_local: datetime,
+        court_ids: tuple[int, ...],
+        service_id: int,
+    ) -> bool:
+        """True once a sibling booked the slot. While the fire lock is held the
+        won event is only a provisional claim that may be released on a miss —
+        giving up on it would drop the window attempt for good."""
+        key = (booking_name, slot_dt_local, court_ids, service_id)
+        return self._won_event_for(*key).is_set() and not self._fire_lock_for(*key).locked()
+
     def _fire_lock_for(
         self,
         booking_name: str,
@@ -742,7 +755,12 @@ class SchedulerLoop:
             if current_task is not None:
                 self._running.add(current_task)
 
-            if won_event.is_set():
+            if self._slot_taken_care_of(
+                booking.name,
+                scheduled.slot_dt_local,
+                booking.court_ids,
+                booking.service_id,
+            ):
                 log.info("attempt_skipped_sibling_won")
                 return
 
@@ -1040,7 +1058,12 @@ class SchedulerLoop:
             if current_task is not None:
                 self._running.add(current_task)
 
-            if won_event.is_set():
+            if self._slot_taken_care_of(
+                booking.name,
+                scheduled.slot_dt_local,
+                booking.court_ids,
+                booking.service_id,
+            ):
                 log.info("post_window_poll_skipped_sibling_won")
                 return
 

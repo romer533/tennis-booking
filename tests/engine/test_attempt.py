@@ -225,7 +225,8 @@ class TestAttemptConfigValidation:
             profile_name="roman",
         )
         assert cfg.parallel_shots == 2
-        assert cfg.not_open_retry_ms == 100
+        assert cfg.not_open_retry_ms == 1000
+        assert cfg.not_open_max_shots == 3
         assert cfg.global_deadline_s == 10.0
 
 

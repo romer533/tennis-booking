@@ -10,8 +10,8 @@ from datetime import datetime, timedelta
 from tennis_booking.altegio import (
     AltegioBusinessError,
     AltegioTransportError,
+    BookableStaff,
     BookingResponse,
-    TimeSlot,
 )
 from tennis_booking.config.schema import GracePollingConfig
 from tennis_booking.engine.attempt import AttemptConfig, BookingAttempt
@@ -45,11 +45,11 @@ def _claim() -> SlotClaim:
     return SlotClaim(won=asyncio.Event(), lock=asyncio.Lock())
 
 
-def _bookable() -> list[TimeSlot]:
-    return [TimeSlot(dt=SLOT, is_bookable=True, staff_id=None)]
+def _bookable() -> list[BookableStaff]:
+    return [BookableStaff(staff_id=STAFF_ID, is_bookable=True)]
 
 
-async def test_not_open_retries_slow_down_after_the_burst(
+async def test_window_spends_only_three_shots_per_slot(
     attempt_config: Callable[..., AttemptConfig],
     fake_client: Callable[..., FakeAltegioClient],
     make_clock: Callable[..., FakeClock],
@@ -59,10 +59,35 @@ async def test_not_open_retries_slow_down_after_the_burst(
     client.set_default_side_effect(_snv())
     cfg = attempt_config(parallel_shots=1)
 
-    await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
+    result = await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
 
-    # 5s not-open window: 6 fast retries, then one every 0.7s. It used to be ~50.
-    assert 8 <= len(client.create_booking_calls) <= 14
+    assert result.business_code == "service_not_available"
+    assert len(client.create_booking_calls) == 3
+
+
+async def test_grace_shoots_only_the_court_reported_free(
+    attempt_config: Callable[..., AttemptConfig],
+    fake_client: Callable[..., FakeAltegioClient],
+    make_clock: Callable[..., FakeClock],
+    window_open: datetime,
+) -> None:
+    free = STAFF_ID + 4
+    busy = [BookableStaff(staff_id=STAFF_ID, is_bookable=False)]
+    client = fake_client(
+        [_snv(), _snv(), _snv(), BOOKED],
+        staff_search_effects=[busy, [BookableStaff(staff_id=free, is_bookable=True)]],
+    )
+    cfg = attempt_config(
+        court_ids=tuple(STAFF_ID + i for i in range(7)), max_parallel_shots=1, grace_polling=GRACE
+    )
+    clock = make_clock()
+
+    result = await BookingAttempt(cfg, as_altegio_client(client), as_clock(clock)).run(window_open)
+
+    assert result.status == "won"
+    assert len(client.create_booking_calls) == 4
+    assert client.create_booking_calls[-1]["staff_id"] == free
+    assert 5.0 in clock.sleep_calls  # configured 10s is shortened
 
 
 async def test_rate_limited_shot_is_retried_and_wins(
@@ -87,13 +112,13 @@ async def test_rate_limit_outliving_the_fire_deadline_goes_to_grace(
     make_clock: Callable[..., FakeClock],
     window_open: datetime,
 ) -> None:
-    client = fake_client([_limited(retry_after_s=60.0), BOOKED], search_effects=[_bookable()])
+    client = fake_client([_limited(retry_after_s=60.0), BOOKED], staff_search_effects=[_bookable()])
     cfg = attempt_config(parallel_shots=1, grace_polling=GRACE, claim=_claim())
 
     result = await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
 
     assert result.status == "won"
-    assert len(client.search_timeslots_calls) == 1
+    assert len(client.search_staff_calls) == 1
     assert cfg.claim is not None and cfg.claim.won.is_set()
 
 
@@ -103,7 +128,7 @@ async def test_grace_fire_respects_the_shot_cap(
     make_clock: Callable[..., FakeClock],
     window_open: datetime,
 ) -> None:
-    client = fake_client([_limited(60.0), BOOKED], search_effects=[_bookable()])
+    client = fake_client([_limited(60.0), BOOKED], staff_search_effects=[_bookable()])
     cfg = attempt_config(
         court_ids=tuple(STAFF_ID + i for i in range(7)), max_parallel_shots=1, grace_polling=GRACE
     )
@@ -140,11 +165,11 @@ async def test_grace_stops_when_a_sibling_books(
 ) -> None:
     claim = _claim()
 
-    async def sibling_wins() -> list[TimeSlot]:
+    async def sibling_wins() -> list[BookableStaff]:
         claim.won.set()
         return _bookable()
 
-    client = fake_client([_limited(60.0)], search_effects=[sibling_wins])
+    client = fake_client([_limited(60.0)], staff_search_effects=[sibling_wins])
     cfg = attempt_config(parallel_shots=1, grace_polling=GRACE, claim=claim)
 
     result = await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
@@ -198,7 +223,7 @@ async def test_grace_stops_after_a_shot_with_a_lost_response(
     window_open: datetime,
 ) -> None:
     """A second shot could book the same hour twice — claim the slot and stop."""
-    client = fake_client([_limited(60.0), AltegioTransportError("ReadTimeout")], search_effects=[_bookable()])
+    client = fake_client([_limited(60.0), AltegioTransportError("ReadTimeout")], staff_search_effects=[_bookable()])
     cfg = attempt_config(parallel_shots=1, grace_polling=GRACE, claim=_claim())
 
     result = await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
@@ -223,7 +248,7 @@ async def test_grace_survives_a_poll_that_claims_and_misses(
 
         async def sleep(self, seconds: float) -> None:
             await super().sleep(seconds)
-            if seconds != GRACE.interval_s:
+            if seconds != 5.0:
                 return
             self.ticks += 1
             if self.ticks == 1:
@@ -233,7 +258,7 @@ async def test_grace_survives_a_poll_that_claims_and_misses(
                 claim.won.clear()
                 claim.lock.release()
 
-    client = fake_client([_limited(60.0), BOOKED], search_effects=[_bookable()])
+    client = fake_client([_limited(60.0), BOOKED], staff_search_effects=[_bookable()])
     cfg = attempt_config(parallel_shots=1, grace_polling=GRACE, claim=claim)
     clock = PollMidFire(initial_utc=make_clock().now_utc())
 
@@ -253,5 +278,40 @@ async def test_lost_response_followed_by_429_does_not_enter_grace(
 
     await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
 
-    assert client.search_timeslots_calls == []
+    assert client.search_staff_calls == []
     assert len(client.create_booking_calls) == 2
+
+
+async def test_grace_stops_hammering_a_court_that_keeps_refusing(
+    attempt_config: Callable[..., AttemptConfig],
+    fake_client: Callable[..., FakeAltegioClient],
+    make_clock: Callable[..., FakeClock],
+    window_open: datetime,
+) -> None:
+    client = fake_client([])
+    client.set_default_side_effect(_snv())
+    cfg = attempt_config(
+        court_ids=tuple(STAFF_ID + i for i in range(7)),
+        max_parallel_shots=1,
+        grace_polling=GracePollingConfig(period_s=900, interval_s=10),
+    )
+
+    await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
+
+    # 3 window shots + 5 quick grace shots + at most one a minute for 15 minutes.
+    assert len(client.create_booking_calls) <= 3 + 5 + 15
+
+
+async def test_lost_window_response_does_not_lead_to_grace(
+    attempt_config: Callable[..., AttemptConfig],
+    fake_client: Callable[..., FakeAltegioClient],
+    make_clock: Callable[..., FakeClock],
+    window_open: datetime,
+) -> None:
+    client = fake_client([AltegioTransportError("ReadTimeout")])
+    client.set_default_side_effect(_snv())
+    cfg = attempt_config(grace_polling=GRACE)
+
+    await BookingAttempt(cfg, as_altegio_client(client), as_clock(make_clock())).run(window_open)
+
+    assert client.search_staff_calls == []

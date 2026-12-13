@@ -75,3 +75,22 @@ async def test_post_window_poll_only_when_regular_poll_is_not_watching_yet(
     assert len(post_created) == post_window_polls
     alive.cancel()
     await loop.stop()
+
+
+async def test_provisional_claim_does_not_count_as_booked(
+    fake_client: Callable[..., FakeAltegioClient],
+    make_clock: Callable[..., FakeClock],
+    ok_ntp_checker: FakeNTPChecker,
+) -> None:
+    booking = _booking()
+    post_factory, _ = _make_post_factory()
+    loop = _build_loop(
+        _config(booking), make_clock(), fake_client([]), ntp_checker=ok_ntp_checker,
+        attempt_factory=None, post_window_poll_factory=post_factory,
+    )
+    key = (booking.name, SLOT_LOCAL, booking.court_ids, booking.service_id)
+    loop._won_event_for(*key).set()
+
+    async with loop._fire_lock_for(*key):
+        assert not loop._slot_taken_care_of(*key)
+    assert loop._slot_taken_care_of(*key)

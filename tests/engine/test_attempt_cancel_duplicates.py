@@ -13,6 +13,7 @@ from typing import Any
 from tennis_booking.altegio import (
     AltegioBusinessError,
     AltegioTransportError,
+    BookableStaff,
     BookingResponse,
     TimeSlot,
 )
@@ -25,6 +26,7 @@ from .conftest import (
     STAFF_ID,
     FakeAltegioClient,
     FakeClock,
+    all_courts_free,
     as_altegio_client,
     as_clock,
 )
@@ -258,6 +260,9 @@ class _PollFakeClient:
         self.search_calls: list[dict[str, Any]] = []
         self.booking_calls: list[dict[str, Any]] = []
         self.cancel_calls: list[dict[str, Any]] = []
+
+    async def search_staff_at_datetime(self, **_kwargs: object) -> list[BookableStaff]:
+        return all_courts_free()
 
     @property
     def config(self) -> Any:

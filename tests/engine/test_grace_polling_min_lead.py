@@ -11,8 +11,8 @@ from datetime import UTC, datetime, timedelta
 
 from tennis_booking.altegio import (
     AltegioBusinessError,
+    BookableStaff,
     BookingResponse,
-    TimeSlot,
 )
 from tennis_booking.common.tz import ALMATY
 from tennis_booking.config.schema import GracePollingConfig
@@ -39,8 +39,8 @@ def _snv() -> AltegioBusinessError:
     )
 
 
-def _bookable_slot(dt: datetime, staff_id: int | None = None) -> TimeSlot:
-    return TimeSlot(dt=dt, is_bookable=True, staff_id=staff_id)
+def _free() -> list[BookableStaff]:
+    return [BookableStaff(staff_id=STAFF_ID, is_bookable=True)]
 
 
 def _make_close_clock(slot: datetime, hours_before: float) -> FakeClock:
@@ -76,7 +76,7 @@ async def test_grace_fire_skipped_when_clock_drifts_past_threshold(
     client.set_default_side_effect(_snv())
     # Search returns bookable on first iteration → grace fire would happen,
     # but guard must intercept it.
-    client.add_search([_bookable_slot(slot)])
+    client.add_staff_search(_free())
 
     cfg = attempt_config(
         slot_dt_local=slot,
@@ -96,7 +96,7 @@ async def test_grace_fire_skipped_when_clock_drifts_past_threshold(
     assert result.business_code == "too_close_to_slot"
     # Search was called (grace entered) but grace fire skipped guard → no
     # additional POST. Initial-phase POSTs still counted.
-    assert len(client.search_timeslots_calls) >= 1
+    assert len(client.search_staff_calls) >= 1
     # The grace-phase fire would have added booking calls; verify none came
     # AFTER the search call (we can compare counts vs prior to search).
     # Simplest invariant: the result is error/too_close_to_slot, and the won
@@ -116,11 +116,11 @@ async def test_grace_fire_proceeds_when_outside_guard(
     client = fake_client([])
     client.set_default_side_effect(_snv())
 
-    async def bookable_then_flip() -> list[TimeSlot]:
+    async def bookable_then_flip() -> list[BookableStaff]:
         client.set_default_side_effect(_booking(101))
-        return [_bookable_slot(slot)]
+        return _free()
 
-    client.add_search(bookable_then_flip)
+    client.add_staff_search(bookable_then_flip)
 
     cfg = attempt_config(
         slot_dt_local=slot,
@@ -173,4 +173,4 @@ async def test_grace_initial_fire_blocked_by_guard_when_too_close(
     assert result.business_code == "too_close_to_slot"
     # Initial fire blocked → no POST, no search.
     assert len(client.create_booking_calls) == 0
-    assert len(client.search_timeslots_calls) == 0
+    assert len(client.search_staff_calls) == 0

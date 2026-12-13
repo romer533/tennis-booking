@@ -61,3 +61,16 @@ def test_telegram_token_is_redacted_from_httpx_request_line() -> None:
     _BearerRedactFilter().filter(record)
     assert "SECRET" not in record.getMessage()
     assert "api.telegram.org/bot***/sendMessage" in record.getMessage()
+
+
+async def test_no_booking_post_is_sent_while_banned() -> None:
+    with respx.mock(base_url=BASE_URL) as mock:
+        route = mock.post(BOOK_PATH).mock(return_value=httpx.Response(429, json={"retry_after": 600}))
+        async with AltegioClient(_make_config()) as client:
+            with pytest.raises(AltegioTransportError):
+                await _book(client)
+            with pytest.raises(AltegioTransportError) as exc:
+                await _book(client)
+    assert route.call_count == 1
+    assert exc.value.cause == "rate_limited"
+    assert exc.value.retry_after_s is not None and 590 < exc.value.retry_after_s <= 600

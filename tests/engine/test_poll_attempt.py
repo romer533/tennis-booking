@@ -31,6 +31,7 @@ from .conftest import (
     FakeClock,
     SideEffect,
     StaffSearchEffect,
+    all_courts_free,
 )
 
 
@@ -164,8 +165,8 @@ class FakePollClient:
         )
         await asyncio.sleep(0)
         if not self._staff_search_effects:
-            # No scripted effect → engine falls back to blind random.
-            raise AltegioTransportError("no_atomic_search_effect_scripted")
+            await asyncio.sleep(0)
+            return all_courts_free()
         effect = self._staff_search_effects.pop(0)
         if isinstance(effect, list):
             return effect
@@ -779,7 +780,7 @@ async def test_search_call_uses_correct_date_and_staff_ids() -> None:
 def _patch_fire(poll: PollAttempt, result: AttemptResult) -> None:
     """Replace `_fire_shots` with a stub returning a fixed `AttemptResult`."""
 
-    async def _stub(*, start_mono: float) -> AttemptResult:
+    async def _stub(**_kwargs: object) -> AttemptResult:
         return result
 
     poll._fire_shots = _stub  # type: ignore[method-assign]  # noqa: SLF001

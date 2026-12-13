@@ -16,17 +16,19 @@ import pytest
 from tennis_booking.altegio import (
     AltegioBusinessError,
     AltegioTransportError,
+    BookableStaff,
     BookingResponse,
-    TimeSlot,
 )
 from tennis_booking.config.schema import GracePollingConfig
 from tennis_booking.engine.attempt import AttemptConfig, BookingAttempt
 
 from .conftest import (
+    SERVICE_ID,
     SLOT,
     STAFF_ID,
     FakeAltegioClient,
     FakeClock,
+    all_courts_free,
     as_altegio_client,
     as_clock,
 )
@@ -47,12 +49,15 @@ def _snv(http_status: int = 422) -> AltegioBusinessError:
     )
 
 
-def _bookable_slot(staff_id: int | None = None, dt: datetime | None = None) -> TimeSlot:
-    return TimeSlot(dt=dt or SLOT, is_bookable=True, staff_id=staff_id)
+def _free(*staff_ids: int) -> list[BookableStaff]:
+    """search/staff answer: these courts are free (none given — all of them)."""
+    if not staff_ids:
+        return all_courts_free()
+    return [BookableStaff(staff_id=i, is_bookable=True) for i in staff_ids]
 
 
-def _not_bookable_slot(staff_id: int | None = None, dt: datetime | None = None) -> TimeSlot:
-    return TimeSlot(dt=dt or SLOT, is_bookable=False, staff_id=staff_id)
+def _busy() -> list[BookableStaff]:
+    return [BookableStaff(staff_id=STAFF_ID, is_bookable=False)]
 
 
 def _grace_polling(period_s: int = 120, interval_s: int = 10) -> GracePollingConfig:
@@ -80,7 +85,7 @@ class TestG7NoGraceIfWin:
         assert result.status == "won"
         assert result.booking is not None
         assert result.booking.record_id == 42
-        assert len(client.search_timeslots_calls) == 0
+        assert len(client.search_staff_calls) == 0
 
 
 # ---- G13: backward compat ---------------------------------------------------
@@ -110,7 +115,7 @@ class TestG13BackwardCompat:
 
         assert result.status == "timeout"
         assert result.business_code == "service_not_available"
-        assert len(client.search_timeslots_calls) == 0
+        assert len(client.search_staff_calls) == 0
 
 
 # ---- G1: happy path -- snv → grace → search bookable → fire → won ----------
@@ -135,11 +140,11 @@ class TestG1GraceHappyPath:
 
         # Search returns bookable on first iter; we flip create_booking default
         # to booking response right at search time.
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(101))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(bookable_then_flip)
+        client.add_staff_search(bookable_then_flip)
 
         cfg = attempt_config(
             court_ids=court_ids,
@@ -157,7 +162,7 @@ class TestG1GraceHappyPath:
         assert result.phase == "window"  # grace persists with phase=window per spec
         assert result.booking is not None
         assert result.booking.record_id == 101
-        assert len(client.search_timeslots_calls) >= 1
+        assert len(client.search_staff_calls) >= 1
 
 
 # ---- G3: grace timeout — period_s exhausted --------------------------------
@@ -175,7 +180,7 @@ class TestG3GraceTimeout:
         client = fake_client([])
         client.set_default_side_effect(_snv())
         # Search effects: many "no match" responses; loop continues until period_s exhausted.
-        client.add_search(*[[_not_bookable_slot()] for _ in range(20)])
+        client.add_staff_search(*[_busy() for _ in range(200)])
 
         cfg = attempt_config(
             court_ids=(STAFF_ID, STAFF_ID + 1, STAFF_ID + 2, STAFF_ID + 3),
@@ -191,7 +196,7 @@ class TestG3GraceTimeout:
 
         assert result.status == "timeout"
         assert result.business_code == "grace_period_exhausted"
-        assert len(client.search_timeslots_calls) >= 1
+        assert len(client.search_staff_calls) >= 1
 
 
 # ---- G16: grace triggers on ANY service_not_available (was: requires ALL) --
@@ -225,11 +230,11 @@ class TestG16GraceTriggersOnAnySnv:
         # После исчерпания скрипта — sticky default snv (для retries в not_open loop).
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(2001))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(bookable_then_flip)
+        client.add_staff_search(bookable_then_flip)
 
         cfg = attempt_config(
             court_ids=(STAFF_ID, STAFF_ID + 1, STAFF_ID + 2, STAFF_ID + 3),
@@ -246,7 +251,7 @@ class TestG16GraceTriggersOnAnySnv:
         assert result.status == "won"
         assert result.booking is not None
         assert result.booking.record_id == 2001
-        assert len(client.search_timeslots_calls) >= 1
+        assert len(client.search_staff_calls) >= 1
 
     async def test_one_snv_six_unknown_triggers_grace(
         self,
@@ -270,11 +275,11 @@ class TestG16GraceTriggersOnAnySnv:
         )
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(2002))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(bookable_then_flip)
+        client.add_staff_search(bookable_then_flip)
 
         cfg = attempt_config(
             court_ids=tuple(STAFF_ID + i for i in range(7)),
@@ -324,7 +329,7 @@ class TestG16GraceTriggersOnAnySnv:
 
         assert result.status == "lost"
         assert result.business_code == "weird_code"
-        assert len(client.search_timeslots_calls) == 0
+        assert len(client.search_staff_calls) == 0
 
     async def test_slot_taken_overrides_mix_snv_unknown(
         self,
@@ -368,7 +373,7 @@ class TestG16GraceTriggersOnAnySnv:
 
             assert result.status == "lost"
             assert result.business_code == "slot_taken"
-            assert len(client.search_timeslots_calls) == 0
+            assert len(client.search_staff_calls) == 0
         finally:
             attempt_mod.SLOT_TAKEN_CODES = original  # type: ignore[misc]
 
@@ -406,7 +411,7 @@ class TestG16GraceTriggersOnAnySnv:
 
         assert result.status == "error"
         assert result.business_code == "unauthorized"
-        assert len(client.search_timeslots_calls) == 0
+        assert len(client.search_staff_calls) == 0
 
     async def test_mix_snv_unknown_grace_none_timeouts(
         self,
@@ -459,13 +464,13 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(200))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(
-            [_not_bookable_slot()],
-            [_not_bookable_slot()],
+        client.add_staff_search(
+            _busy(),
+            _busy(),
             bookable_then_flip,
         )
 
@@ -484,7 +489,7 @@ class TestGraceStateMachine:
         assert result.status == "won"
         assert result.booking is not None
         assert result.booking.record_id == 200
-        assert len(client.search_timeslots_calls) == 3
+        assert len(client.search_staff_calls) == 3
 
     async def test_grace_search_returns_empty_list_no_match(
         self,
@@ -496,7 +501,7 @@ class TestGraceStateMachine:
         clock = make_clock()
         client = fake_client([])
         client.set_default_side_effect(_snv())
-        client.add_search(*[[] for _ in range(10)])
+        client.add_staff_search(*[[] for _ in range(200)])
 
         cfg = attempt_config(
             court_ids=(STAFF_ID,),
@@ -525,11 +530,11 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(300))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(
+        client.add_staff_search(
             AltegioTransportError("ReadTimeout"),
             AltegioTransportError("ConnectError"),
             bookable_then_flip,
@@ -550,7 +555,7 @@ class TestGraceStateMachine:
         assert result.status == "won"
         assert result.booking is not None
         assert result.booking.record_id == 300
-        assert len(client.search_timeslots_calls) == 3
+        assert len(client.search_staff_calls) == 3
 
     async def test_grace_search_business_err_non_config_retried(
         self,
@@ -564,11 +569,11 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(400))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(
+        client.add_staff_search(
             AltegioBusinessError(code="weird", message="m", http_status=400),
             bookable_then_flip,
         )
@@ -599,7 +604,7 @@ class TestGraceStateMachine:
         clock = make_clock()
         client = fake_client([])
         client.set_default_side_effect(_snv())
-        client.add_search(
+        client.add_staff_search(
             AltegioBusinessError(code="unauthorized", message="m", http_status=401),
         )
 
@@ -629,11 +634,11 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(500))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(
+        client.add_staff_search(
             ValueError("unexpected"),
             bookable_then_flip,
         )
@@ -660,19 +665,19 @@ class TestGraceStateMachine:
         window_open: datetime,
     ) -> None:
         """В grace fire всё ещё snv (race: search видел bookable, но другой клиент успел).
-        Должны продолжать polling."""
+        Должны продолжать polling; отказавшие courts отдыхают 60s."""
         clock = make_clock()
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
         # 2 search returns bookable, but stays snv until 2nd search; then flip to win.
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(600))
-            return [_bookable_slot()]
+            return _free(STAFF_ID + 1)
 
-        client.add_search(
-            [_bookable_slot()],  # 1st: bookable but fire returns snv (race)
-            bookable_then_flip,  # 2nd: bookable, switch default to win
+        client.add_staff_search(
+            _free(STAFF_ID),  # 1st: bookable but fire returns snv (race)
+            bookable_then_flip,  # 2nd: another court, switch default to win
         )
 
         cfg = attempt_config(
@@ -690,7 +695,7 @@ class TestGraceStateMachine:
         assert result.status == "won"
         assert result.booking is not None
         assert result.booking.record_id == 600
-        assert len(client.search_timeslots_calls) == 2
+        assert len(client.search_staff_calls) == 2
 
     async def test_grace_fire_transport_only_continues_polling(
         self,
@@ -703,15 +708,15 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def first_search() -> list[TimeSlot]:
+        async def first_search() -> list[BookableStaff]:
             client.set_default_side_effect(AltegioTransportError("ReadTimeout"))
-            return [_bookable_slot()]
+            return _free()
 
-        async def second_search() -> list[TimeSlot]:
+        async def second_search() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(700))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(first_search, second_search)
+        client.add_staff_search(first_search, second_search)
 
         cfg = attempt_config(
             court_ids=(STAFF_ID,),
@@ -740,13 +745,13 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(
                 AltegioBusinessError(code="unauthorized", message="m", http_status=401)
             )
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(bookable_then_flip)
+        client.add_staff_search(bookable_then_flip)
 
         cfg = attempt_config(
             court_ids=(STAFF_ID,),
@@ -776,17 +781,17 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def first_search() -> list[TimeSlot]:
+        async def first_search() -> list[BookableStaff]:
             client.set_default_side_effect(
                 AltegioBusinessError(code="weird", message="x", http_status=422)
             )
-            return [_bookable_slot()]
+            return _free()
 
-        async def second_search() -> list[TimeSlot]:
+        async def second_search() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(800))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(first_search, second_search)
+        client.add_staff_search(first_search, second_search)
 
         cfg = attempt_config(
             court_ids=(STAFF_ID,),
@@ -816,11 +821,11 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(900))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(bookable_then_flip)
+        client.add_staff_search(bookable_then_flip)
 
         cfg = attempt_config(
             court_ids=(10, 11, 12, 13),
@@ -851,11 +856,11 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(1000))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(bookable_then_flip)
+        client.add_staff_search(bookable_then_flip)
 
         cfg = attempt_config(
             court_ids=(50, 51, 52),
@@ -869,9 +874,9 @@ class TestGraceStateMachine:
         attempt = BookingAttempt(cfg, as_altegio_client(client), as_clock(clock))
         await attempt.run(window_open)
 
-        first_search = client.search_timeslots_calls[0]
-        assert first_search["date_local"] == SLOT.date()
-        assert set(first_search["staff_ids"]) == {50, 51, 52}
+        first_search = client.search_staff_calls[0]
+        assert first_search["datetime_local"] == SLOT
+        assert first_search["service_id"] == SERVICE_ID
         assert first_search["timeout_s"] == 5.0
 
     async def test_grace_search_match_filters_by_staff_id(
@@ -886,12 +891,12 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(1100))
-            return [_bookable_slot(staff_id=10)]
+            return _free(10)
 
-        client.add_search(
-            [_bookable_slot(staff_id=999)],  # staff_id not in court_ids — skipped
+        client.add_staff_search(
+            _free(999),  # staff_id not in court_ids — skipped
             bookable_then_flip,
         )
 
@@ -908,78 +913,7 @@ class TestGraceStateMachine:
         result = await attempt.run(window_open)
 
         assert result.status == "won"
-        assert len(client.search_timeslots_calls) == 2
-
-    async def test_grace_search_match_filters_by_dt(
-        self,
-        attempt_config: Callable[..., AttemptConfig],
-        fake_client: Callable[..., FakeAltegioClient],
-        make_clock: Callable[..., FakeClock],
-        window_open: datetime,
-    ) -> None:
-        """Slot с другим временем — не матч."""
-        from tennis_booking.common.tz import ALMATY
-
-        wrong_dt = datetime(2026, 4, 26, 22, 0, 0, tzinfo=ALMATY)  # 22:00 vs SLOT 23:00
-        clock = make_clock()
-        client = fake_client([])
-        client.set_default_side_effect(_snv())
-
-        async def bookable_then_flip() -> list[TimeSlot]:
-            client.set_default_side_effect(_booking(1200))
-            return [_bookable_slot()]
-
-        client.add_search(
-            [_bookable_slot(dt=wrong_dt)],
-            bookable_then_flip,
-        )
-
-        cfg = attempt_config(
-            court_ids=(STAFF_ID,),
-            parallel_shots=1,
-            not_open_retry_ms=100,
-            not_open_deadline_s=1.0,
-            global_deadline_s=2.0,
-            grace_polling=_grace_polling(period_s=180, interval_s=10),
-        )
-
-        attempt = BookingAttempt(cfg, as_altegio_client(client), as_clock(clock))
-        result = await attempt.run(window_open)
-
-        assert result.status == "won"
-        assert len(client.search_timeslots_calls) == 2
-
-    async def test_grace_search_match_with_null_staff_id(
-        self,
-        attempt_config: Callable[..., AttemptConfig],
-        fake_client: Callable[..., FakeAltegioClient],
-        make_clock: Callable[..., FakeClock],
-        window_open: datetime,
-    ) -> None:
-        """Slot с staff_id=None (server-side filter applied) — считается match."""
-        clock = make_clock()
-        client = fake_client([])
-        client.set_default_side_effect(_snv())
-
-        async def bookable_then_flip() -> list[TimeSlot]:
-            client.set_default_side_effect(_booking(1300))
-            return [_bookable_slot(staff_id=None)]
-
-        client.add_search(bookable_then_flip)
-
-        cfg = attempt_config(
-            court_ids=(STAFF_ID,),
-            parallel_shots=1,
-            not_open_retry_ms=100,
-            not_open_deadline_s=1.0,
-            global_deadline_s=2.0,
-            grace_polling=_grace_polling(period_s=180, interval_s=10),
-        )
-
-        attempt = BookingAttempt(cfg, as_altegio_client(client), as_clock(clock))
-        result = await attempt.run(window_open)
-
-        assert result.status == "won"
+        assert len(client.search_staff_calls) == 2
 
     async def test_grace_phase_persists_with_window_phase(
         self,
@@ -993,11 +927,11 @@ class TestGraceStateMachine:
         client = fake_client([])
         client.set_default_side_effect(_snv())
 
-        async def bookable_then_flip() -> list[TimeSlot]:
+        async def bookable_then_flip() -> list[BookableStaff]:
             client.set_default_side_effect(_booking(1400))
-            return [_bookable_slot()]
+            return _free()
 
-        client.add_search(bookable_then_flip)
+        client.add_staff_search(bookable_then_flip)
 
         cfg = attempt_config(
             court_ids=(STAFF_ID,),
@@ -1024,13 +958,13 @@ class TestGraceStateMachine:
         """External cancel during grace must propagate."""
         clock = make_clock()
 
-        async def hang_search() -> list[TimeSlot]:
+        async def hang_search() -> list[BookableStaff]:
             await asyncio.sleep(3600)
-            return [_bookable_slot()]
+            return _free()
 
         client = fake_client([])
         client.set_default_side_effect(_snv())
-        client.add_search(hang_search)
+        client.add_staff_search(hang_search)
 
         cfg = attempt_config(
             court_ids=(STAFF_ID,),
