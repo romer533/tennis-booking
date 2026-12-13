@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from datetime import date, datetime
 from types import TracebackType
 from typing import Any
@@ -45,6 +46,9 @@ _DEFAULT_LIMITS = httpx.Limits(max_connections=10, max_keepalive_connections=5)
 _MAX_ERROR_BODY_CHARS = 500
 
 _logger = logging.getLogger(__name__)
+
+# How long to stop posting bookings after a 429 that names no Retry-After.
+_DEFAULT_BAN_S = 30.0
 
 # Global filter on httpx + httpcore loggers — strips Bearer tokens from formatted records.
 # httpcore вызывает trace-logging на уровне raw bytes (HTTPCORE_LOG_LEVEL=trace) — там тоже может всплыть header.
@@ -97,6 +101,8 @@ class AltegioClient:
         self._external_http = http is not None
         self._http: httpx.AsyncClient | None = http
         self._closed = False
+        # time.monotonic() until which Cloudflare bans booking POSTs (429).
+        self._booking_blocked_until = 0.0
 
     @property
     def config(self) -> AltegioConfig:
@@ -226,7 +232,17 @@ class AltegioClient:
             )
             return BookingResponse(record_id=0, record_hash="dry-run")
 
-        return await self._post_booking(request, timeout_s=timeout_s)
+        blocked_for_s = self._booking_blocked_until - time.monotonic()
+        if blocked_for_s > 0:
+            # Posting into an active ban only burns attempts; answer locally.
+            raise AltegioTransportError("rate_limited", retry_after_s=blocked_for_s)
+        try:
+            return await self._post_booking(request, timeout_s=timeout_s)
+        except AltegioTransportError as e:
+            if e.cause == "rate_limited":
+                ban_s = e.retry_after_s if e.retry_after_s is not None else _DEFAULT_BAN_S
+                self._booking_blocked_until = max(self._booking_blocked_until, time.monotonic() + ban_s)
+            raise
 
     async def search_timeslots(
         self,

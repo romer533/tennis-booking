@@ -10,7 +10,6 @@ from pydantic import SecretStr
 
 from tennis_booking.altegio import (
     AltegioConfig,
-    AltegioTransportError,
     BookableStaff,
     BookingResponse,
     TimeSlot,
@@ -243,12 +242,9 @@ class FakeAltegioClient:
         }
         self.search_staff_calls.append(call)
         if not self._staff_search_effects:
-            # Default behaviour: legacy tests don't script atomic check.
-            # Raise transport error so engine falls back to blind random and
-            # legacy assertions about which courts fired stay valid. Tests
-            # that exercise the atomic-check path explicitly script effects.
+            # Tests that exercise the check itself script effects explicitly.
             await asyncio.sleep(0)
-            raise AltegioTransportError("no_atomic_search_effect_scripted")
+            return all_courts_free()
         effect = self._staff_search_effects.pop(0)
         await asyncio.sleep(0)
         if isinstance(effect, list):
@@ -256,6 +252,12 @@ class FakeAltegioClient:
         if isinstance(effect, BaseException):
             raise effect
         return await effect()
+
+
+def all_courts_free() -> list[BookableStaff]:
+    """search/staff answer used when a test does not care which courts are free."""
+    ids = [*range(1, 201), 1513587, *range(1521500, 1521601)]
+    return [BookableStaff(staff_id=i, is_bookable=True) for i in ids]
 
 
 def _default_config(*, dry_run: bool = False) -> AltegioConfig:

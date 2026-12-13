@@ -15,6 +15,7 @@ from pydantic import SecretStr
 
 from tennis_booking.altegio import (
     AltegioConfig,
+    BookableStaff,
     BookingResponse,
     TimeSlot,
 )
@@ -32,6 +33,7 @@ from .conftest import (
     STAFF_ID,
     FakeClock,
     SideEffect,
+    all_courts_free,
 )
 
 
@@ -61,6 +63,9 @@ class FakePollClient:
         self._config = config or _config()
         self.search_calls: list[dict[str, Any]] = []
         self.booking_calls: list[dict[str, Any]] = []
+
+    async def search_staff_at_datetime(self, **_kwargs: object) -> list[BookableStaff]:
+        return all_courts_free()
 
     @property
     def config(self) -> AltegioConfig:

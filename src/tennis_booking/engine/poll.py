@@ -34,15 +34,16 @@ from .poll_cache import PollResultCache
 
 __all__ = ["PollAttempt", "PollConfigData"]
 
+# transport_cause of a fire that was skipped because free courts are unknown.
+_UNCHECKED_CAUSE = "atomic_check_unavailable"
+
 _logger = structlog.get_logger(__name__)
 
 _PER_SHOT_TIMEOUT_S = 5.0
 _SEARCH_TIMEOUT_S = 5.0
-# Atomic search/staff check happens in the latency-critical "after detect, before
-# fire" gap. 200ms is the hard ceiling — if the server is slower than this our
-# detection signal is already stale and the cap=1 advantage of the atomic list
-# evaporates, so we'd rather fall back to blind random against the full pool.
-_ATOMIC_CHECK_TIMEOUT_S = 0.2
+# Ceiling on the "which courts are free" check just before a shot. Without an
+# answer nothing is fired: the booking quota is scarcer than a second of delay.
+_ATOMIC_CHECK_TIMEOUT_S = 1.5
 
 # Jitter envelope around interval_s to break synchronised polling waves.
 # Initial jitter: U(0, _INITIAL_JITTER_FRAC * interval_s) one-shot before the
@@ -342,6 +343,11 @@ class PollAttempt:
                 continue
 
             self._log.info("poll_detected_bookable", matched_count=len(bookable))
+            # Ask before taking the claim, so a slow answer cannot hold back a
+            # sibling's window shot.
+            free_courts = (
+                None if self._is_too_close_to_slot() else await self._just_in_time_atomic_check()
+            )
 
             async with claim.lock if claim is not None else nullcontext():
                 # A sibling may have booked while we were awaiting the search.
@@ -353,7 +359,7 @@ class PollAttempt:
                 # that the window-sibling (if still live) can still fire.
                 self._won_event.set()
 
-                result = await self._fire_shots(start_mono=start_mono)
+                result = await self._fire_shots(start_mono=start_mono, bookable_subset=free_courts)
                 if result.status == "won":
                     return result
 
@@ -367,16 +373,18 @@ class PollAttempt:
                 edge_rejected = (
                     result.transport_cause in EDGE_REJECTED_CAUSES and not self._shot_response_lost
                 )
+                unchecked = result.transport_cause == _UNCHECKED_CAUSE
                 if (
                     result.status == "lost"
                     and not self._shot_response_lost
                     and (
                         edge_rejected
+                        or unchecked
                         or (result.business_code is not None and result.transport_cause is None)
                     )
                 ):
                     self._won_event.clear()
-                    if not edge_rejected:
+                    if not (edge_rejected or unchecked):
                         self._fired_on_slots = slots
                     self._log.info(
                         "poll_fire_miss_continuing",
@@ -513,11 +521,9 @@ class PollAttempt:
     async def _just_in_time_atomic_check(self) -> tuple[int, ...] | None:
         """Best-effort: ask Altegio "which staff is bookable RIGHT NOW for this
         datetime?" and return the intersection with our pool. None means the
-        check was disabled or failed — caller should fall back to blind random.
+        check was disabled (caller picks at random) or failed (caller does not fire).
 
-        Latency is bounded by `_ATOMIC_CHECK_TIMEOUT_S` (200ms). Slower than
-        that and the signal is already stale — return None to fall back rather
-        than burn fire latency we'd lose anyway.
+        Bounded by `_ATOMIC_CHECK_TIMEOUT_S`; past it the answer counts as unknown.
         """
         if not self._atomic_search_before_fire_enabled:
             return None
@@ -533,14 +539,14 @@ class PollAttempt:
             )
         except TimeoutError:
             self._log.warning(
-                "atomic_check_failed_falling_back_to_blind",
+                "atomic_check_failed",
                 error_type="timeout",
                 timeout_s=_ATOMIC_CHECK_TIMEOUT_S,
             )
             return None
         except AltegioBusinessError as e:
             self._log.warning(
-                "atomic_check_failed_falling_back_to_blind",
+                "atomic_check_failed",
                 error_type="business",
                 code=e.code,
                 http_status=e.http_status,
@@ -548,7 +554,7 @@ class PollAttempt:
             return None
         except AltegioTransportError as e:
             self._log.warning(
-                "atomic_check_failed_falling_back_to_blind",
+                "atomic_check_failed",
                 error_type="transport",
                 cause=e.cause,
             )
@@ -557,7 +563,7 @@ class PollAttempt:
             raise
         except Exception as e:  # noqa: BLE001 — must never crash fire path
             self._log.warning(
-                "atomic_check_failed_falling_back_to_blind",
+                "atomic_check_failed",
                 error_type="unknown",
                 exc_type=type(e).__name__,
                 error=str(e),
@@ -591,7 +597,9 @@ class PollAttempt:
         time_to_slot_s = (slot_utc - self._clock.now_utc()).total_seconds()
         return time_to_slot_s < threshold_s
 
-    async def _fire_shots(self, *, start_mono: float) -> AttemptResult:
+    async def _fire_shots(
+        self, *, start_mono: float, bookable_subset: tuple[int, ...] | None
+    ) -> AttemptResult:
         if self._is_too_close_to_slot():
             self._log.info(
                 "poll_result",
@@ -614,7 +622,6 @@ class PollAttempt:
         fired_at_utc = self._clock.now_utc()
         self._log.info("poll_fire_at", fired_at_utc=fired_at_utc.isoformat())
 
-        bookable_subset = await self._just_in_time_atomic_check()
         if bookable_subset is not None and not bookable_subset:
             self._log.info(
                 "no_bookable_courts_at_fire",
@@ -629,6 +636,19 @@ class PollAttempt:
                 start_mono=start_mono,
                 business_code="no_bookable_at_fire",
                 transport_cause=None,
+                shots_fired=0,
+            )
+        if bookable_subset is None and self._atomic_search_before_fire_enabled:
+            # A blind shot mostly misses and spends the booking quota.
+            return self._make_result(
+                status="lost",
+                booking=None,
+                duplicates=(),
+                fired_at_utc=fired_at_utc,
+                response_at_utc=None,
+                start_mono=start_mono,
+                business_code=None,
+                transport_cause=_UNCHECKED_CAUSE,
                 shots_fired=0,
             )
         active_court_ids = self._select_active_court_ids(bookable_subset)
@@ -991,6 +1011,7 @@ class PollAttempt:
             # rejected it and we will simply try again.
             and result.business_code not in ("won_by_sibling", "no_bookable_at_fire")
             and result.transport_cause not in EDGE_REJECTED_CAUSES
+            and result.transport_cause != _UNCHECKED_CAUSE
         ):
             text = format_lost_message(
                 slot_dt_local=self._config.slot_dt_local,

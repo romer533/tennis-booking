@@ -11,6 +11,8 @@ import random
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from tennis_booking.altegio import (
     AltegioBusinessError,
     AltegioTransportError,
@@ -100,8 +102,7 @@ async def test_atomic_check_filters_subset_when_enabled() -> None:
     call = fake.search_staff_calls[0]
     assert call["datetime_local"] == SLOT
     assert call["service_id"] == SERVICE_ID
-    # 200ms hard cap on the per-request timeout.
-    assert call["timeout_s"] == 0.2
+    assert call["timeout_s"] == 1.5
 
 
 async def test_atomic_check_no_bookable_skips_fire() -> None:
@@ -144,56 +145,32 @@ async def test_atomic_check_no_bookable_skips_fire() -> None:
     assert len(fake.search_staff_calls) >= 1
 
 
-async def test_atomic_check_falls_back_to_blind_on_transport_failure() -> None:
-    """Atomic check raises transport error → fall back to blind random across pool."""
+@pytest.mark.parametrize(
+    "failure",
+    [
+        AltegioTransportError("ReadTimeout"),
+        AltegioBusinessError(code="bad_filter", message="x", http_status=422),
+    ],
+)
+async def test_failed_atomic_check_fires_nothing_and_checks_again(failure: Exception) -> None:
+    """No blind shots: unknown free courts → skip, ask again on the next tick."""
     clock = _start_clock()
-    pool = (1, 2, 3)
-    booking = BookingResponse(record_id=42, record_hash="abc")
     fake = FakePollClient(
-        search_effects=[[_slot(SLOT, is_bookable=True)]],
-        booking_effects=[booking, booking, booking],
-        staff_search_effects=[AltegioTransportError("ReadTimeout")],
+        search_effects=[[_slot(SLOT, is_bookable=True)], [_slot(SLOT, is_bookable=True)]],
+        booking_effects=[BookingResponse(record_id=42, record_hash="abc")],
+        staff_search_effects=[failure, [_bookable(2)]],
     )
     poll = PollAttempt(
-        _make_attempt_config(court_ids=pool),
+        _make_attempt_config(court_ids=(1, 2, 3)),
         PollConfigData(interval_s=10, start_offset_days=2),
         as_client(fake),
         clock,
-        rng=random.Random(0),
         atomic_search_before_fire_enabled=True,
     )
     result = await poll.run()
     assert result.status == "won"
-    # Without atomic check filter, blind path fires on all pool members
-    # (no max_parallel_shots set → full pool fan-out).
-    fired_courts = {c["staff_id"] for c in fake.booking_calls}
-    assert fired_courts == set(pool)
-
-
-async def test_atomic_check_falls_back_to_blind_on_business_error() -> None:
-    """Atomic check raises business error (e.g. invalid_filter) → fall back to blind."""
-    clock = _start_clock()
-    pool = (1, 2, 3)
-    booking = BookingResponse(record_id=42, record_hash="abc")
-    fake = FakePollClient(
-        search_effects=[[_slot(SLOT, is_bookable=True)]],
-        booking_effects=[booking, booking, booking],
-        staff_search_effects=[
-            AltegioBusinessError(code="bad_filter", message="x", http_status=422)
-        ],
-    )
-    poll = PollAttempt(
-        _make_attempt_config(court_ids=pool),
-        PollConfigData(interval_s=10, start_offset_days=2),
-        as_client(fake),
-        clock,
-        rng=random.Random(0),
-        atomic_search_before_fire_enabled=True,
-    )
-    result = await poll.run()
-    assert result.status == "won"
-    fired_courts = {c["staff_id"] for c in fake.booking_calls}
-    assert fired_courts == set(pool)
+    assert [c["staff_id"] for c in fake.booking_calls] == [2]
+    assert len(fake.search_staff_calls) == 2
 
 
 async def test_atomic_check_disabled_via_flag_uses_blind() -> None:
@@ -221,36 +198,30 @@ async def test_atomic_check_disabled_via_flag_uses_blind() -> None:
     assert fired_courts == set(pool)
 
 
-async def test_atomic_check_timeout_falls_back_to_blind() -> None:
-    """If the atomic check coroutine itself takes longer than the 200ms ceiling,
-    the engine aborts via asyncio.wait_for and falls back to blind random.
-    """
+async def test_slow_atomic_check_fires_nothing() -> None:
+    """Past the ceiling the check is abandoned via asyncio.wait_for: no shot."""
     clock = _start_clock()
-    pool = (1, 2, 3)
-    booking = BookingResponse(record_id=42, record_hash="abc")
 
     async def slow_atomic() -> list[BookableStaff]:
-        # Real wall clock sleep > 200ms; FakeClock won't shorten asyncio.wait_for.
-        await asyncio.sleep(0.5)
-        return [_bookable(c) for c in pool]
+        # Real wall clock sleep; FakeClock won't shorten asyncio.wait_for.
+        await asyncio.sleep(2.0)
+        return [_bookable(1)]
 
     fake = FakePollClient(
-        search_effects=[[_slot(SLOT, is_bookable=True)]],
-        booking_effects=[booking, booking, booking],
-        staff_search_effects=[slow_atomic],
+        search_effects=[[_slot(SLOT, is_bookable=True)], [_slot(SLOT, is_bookable=True)]],
+        booking_effects=[BookingResponse(record_id=42, record_hash="abc")],
+        staff_search_effects=[slow_atomic, [_bookable(3)]],
     )
     poll = PollAttempt(
-        _make_attempt_config(court_ids=pool),
+        _make_attempt_config(court_ids=(1, 2, 3)),
         PollConfigData(interval_s=10, start_offset_days=2),
         as_client(fake),
         clock,
-        rng=random.Random(0),
         atomic_search_before_fire_enabled=True,
     )
     result = await poll.run()
     assert result.status == "won"
-    fired_courts = {c["staff_id"] for c in fake.booking_calls}
-    assert fired_courts == set(pool)
+    assert [c["staff_id"] for c in fake.booking_calls] == [3]
 
 
 async def test_atomic_check_intersected_with_pool() -> None:

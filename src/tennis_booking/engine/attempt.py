@@ -15,7 +15,6 @@ from tennis_booking.altegio import (
     AltegioClient,
     AltegioTransportError,
     BookingResponse,
-    TimeSlot,
 )
 from tennis_booking.common.clock import Clock
 from tennis_booking.common.tz import ALMATY
@@ -55,6 +54,15 @@ _PER_SHOT_MIN_TIMEOUT_S = 0.2
 
 _GRACE_SEARCH_TIMEOUT_S = 5.0
 _GRACE_PER_SHOT_TIMEOUT_S = 5.0
+# Grace only asks "which courts are free" until one is, so it can look often:
+# a configured grace_polling.interval_s above this is shortened.
+_GRACE_MAX_INTERVAL_S = 5.0
+# search/staff may call a court free while book_record keeps refusing it (a
+# per-client limit, say). A refused court rests this long; after this many
+# refusals the whole attempt shoots no more often than that, so grace cannot
+# spend the booking quota.
+_GRACE_REFUSED_COOLDOWN_S = 60.0
+_GRACE_FREE_REFUSALS = 5
 
 # Cloudflare per-IP rate-rule defensive backoff. Empirically (28.04 incident)
 # CF starts blocking ~75% of POSTs when burst exceeds ~30 RPS — slow and cap
@@ -99,12 +107,11 @@ class AttemptConfig:
     profile_name: str
     email: str | None = None
     parallel_shots: int = 2
-    not_open_retry_ms: int = 100
-    # Each shot retries every not_open_retry_ms for the first `burst` answers,
-    # then every `slow` ms. A flat 100ms earned a Cloudflare 429 after ~33
-    # requests in 3s (two attempts in parallel).
-    not_open_burst_retries: int = 6
-    not_open_slow_retry_ms: int = 700
+    not_open_retry_ms: int = 1000
+    # Booking POSTs per shot while the slot is "not open yet". Cloudflare allows
+    # only about 30 POSTs per several minutes (then bans for 10), and slots tend
+    # to open 1-2 minutes after T-0 — grace catches that without spending POSTs.
+    not_open_max_shots: int = 3
     not_open_deadline_s: float = 5.0
     global_deadline_s: float = 10.0
     prearm_lead_s: float = 30.0
@@ -720,58 +727,51 @@ class BookingAttempt:
                 # live (global_deadline > not_open_deadline), drop not_open and keep
                 # transport retrying until global deadline.
                 if not_open_retry_idxs:
+                    for idx in not_open_retry_idxs:
+                        not_open_count_by_idx[idx] = not_open_count_by_idx.get(idx, 0) + 1
+                    not_open_retry_idxs = [
+                        idx
+                        for idx in not_open_retry_idxs
+                        if not_open_count_by_idx[idx] < self._config.not_open_max_shots
+                    ]
                     now_mono = self._clock.monotonic()
                     if now_mono > not_open_deadline_mono:
-                        if not transport_retry_idx_causes and not pending:
-                            await self._cancel_all(pending)
-                            if self._config.grace_polling is not None:
-                                return self._defer_to_grace(
-                                    window_at_mono=window_at_mono,
-                                    fired_at_utc=fired_at_utc,
-                                    start_mono=start_mono,
-                                    not_open_code_seen=not_open_code_seen,
-                                    duplicates=duplicates,
-                                    response_at_utc=response_at_utc,
-                                    prearm_ok=prearm_ok,
-                                    shots_fired=shots_fired,
-                                )
-                            self._log.info(
-                                "result",
-                                status="timeout",
-                                reason="not_open_deadline",
-                                code=not_open_code_seen,
-                            )
-                            return self._make_result(
-                                status="timeout",
-                                booking=None,
-                                duplicates=tuple(duplicates),
+                        not_open_retry_idxs = []
+                    if not_open_retry_idxs:
+                        await self._clock.sleep(self._config.not_open_retry_ms / 1000.0)
+                    elif not transport_retry_idx_causes and not pending:
+                        if (
+                            self._config.grace_polling is not None
+                            and not self._shot_response_lost
+                        ):
+                            return self._defer_to_grace(
+                                window_at_mono=window_at_mono,
                                 fired_at_utc=fired_at_utc,
-                                response_at_utc=response_at_utc,
                                 start_mono=start_mono,
-                                business_code=not_open_code_seen,
-                                transport_cause=None,
+                                not_open_code_seen=not_open_code_seen,
+                                duplicates=duplicates,
+                                response_at_utc=response_at_utc,
                                 prearm_ok=prearm_ok,
                                 shots_fired=shots_fired,
                             )
                         self._log.info(
-                            "not_open_dropped",
-                            reason="not_open_deadline_exceeded_but_transport_live",
+                            "result",
+                            status="timeout",
+                            reason="not_open_deadline",
                             code=not_open_code_seen,
                         )
-                        not_open_retry_idxs = []
-                    else:
-                        for idx in not_open_retry_idxs:
-                            not_open_count_by_idx[idx] = not_open_count_by_idx.get(idx, 0) + 1
-                        in_burst = (
-                            max(not_open_count_by_idx[idx] for idx in not_open_retry_idxs)
-                            <= self._config.not_open_burst_retries
+                        return self._make_result(
+                            status="timeout",
+                            booking=None,
+                            duplicates=tuple(duplicates),
+                            fired_at_utc=fired_at_utc,
+                            response_at_utc=response_at_utc,
+                            start_mono=start_mono,
+                            business_code=not_open_code_seen,
+                            transport_cause=None,
+                            prearm_ok=prearm_ok,
+                            shots_fired=shots_fired,
                         )
-                        delay_ms = (
-                            self._config.not_open_retry_ms
-                            if in_burst
-                            else self._config.not_open_slow_retry_ms
-                        )
-                        await self._clock.sleep(delay_ms / 1000.0)
 
                 for idx in not_open_retry_idxs:
                     task = self._spawn_shot(idx, deadline_at_mono)
@@ -1021,7 +1021,9 @@ class BookingAttempt:
             timeout_s=timeout_s,
         )
 
-    def _select_active_court_ids(self) -> tuple[int, ...]:
+    def _select_active_court_ids(
+        self, bookable: tuple[int, ...] | None = None
+    ) -> tuple[int, ...]:
         """Pick a subset of court_ids to fan out over for this attempt.
 
         Pool mode (len > 1): if max_parallel_shots is set and < pool size,
@@ -1033,6 +1035,8 @@ class BookingAttempt:
         is irrelevant.
         """
         all_ids = self._config.court_ids
+        if bookable is not None:
+            all_ids = tuple(cid for cid in all_ids if cid in bookable)
         cap = self._config.max_parallel_shots
         if cap is None or len(all_ids) <= 1 or cap >= len(all_ids):
             return all_ids
@@ -1195,11 +1199,12 @@ class BookingAttempt:
         prearm_ok: bool,
         shots_fired: int,
     ) -> AttemptResult:
-        """Polls search/timeslots каждые grace_polling.interval_s до grace_deadline.
+        """Asks search/staff which pool courts are free until grace_deadline.
 
-        На первый bookable matched slot — fan-out create_booking на ВСЕ court_ids.
-        Win → return won (phase="window"). Config error → return error.
-        Lost / transport-only / все snv → продолжаем polling.
+        POSTs go only to confirmed free courts (capped by max_parallel_shots):
+        search/timeslots has no service filter and reported slots that could not
+        be booked. Win → won (phase="window"); config error → error; any other
+        miss → keep looking.
         """
         grace = self._config.grace_polling
         assert grace is not None  # invariant: caller already checked
@@ -1215,14 +1220,16 @@ class BookingAttempt:
             if self._config.slot_dt_local.tzinfo is ALMATY
             else self._config.slot_dt_local.astimezone(ALMATY)
         )
-        target_date = target_almaty.date()
-        staff_ids = list(self._config.court_ids)
+        interval_s = min(float(grace.interval_s), _GRACE_MAX_INTERVAL_S)
 
         local_shots_fired = shots_fired
         local_response_at_utc = response_at_utc
+        refused_until: dict[int, float] = {}
+        refusals = 0
+        next_shot_at_mono = 0.0
 
         while True:
-            await self._clock.sleep(grace.interval_s)
+            await self._clock.sleep(interval_s)
 
             claim = self._config.claim
             if claim is not None and claim.won.is_set():
@@ -1254,9 +1261,9 @@ class BookingAttempt:
                 )
 
             try:
-                slots = await self._client.search_timeslots(
-                    date_local=target_date,
-                    staff_ids=staff_ids,
+                entries = await self._client.search_staff_at_datetime(
+                    datetime_local=target_almaty,
+                    service_id=self._config.service_id,
                     timeout_s=_GRACE_SEARCH_TIMEOUT_S,
                 )
             except AltegioBusinessError as e:
@@ -1297,16 +1304,27 @@ class BookingAttempt:
                 )
                 continue
 
-            if not self._has_bookable(slots, target_almaty):
-                self._log.info("grace_search_no_match", slot_count=len(slots))
+            free = tuple(
+                entry.staff_id
+                for entry in entries
+                if entry.is_bookable and entry.staff_id in self._config.court_ids
+            )
+            if not free:
+                self._log.info("grace_search_no_match", response_size=len(entries))
                 continue
+            now_mono = self._clock.monotonic()
+            rested = tuple(c for c in free if refused_until.get(c, 0.0) <= now_mono)
+            if not rested or (refusals >= _GRACE_FREE_REFUSALS and now_mono < next_shot_at_mono):
+                self._log.info("grace_waiting_after_refusal", bookable_staff_ids=list(free))
+                continue
+            targets = self._select_active_court_ids(rested)
 
             claim = self._config.claim
             if claim is not None and claim.lock.locked():
                 self._log.info("grace_skipped_sibling_firing")
                 continue
 
-            self._log.info("grace_search_match_fire")
+            self._log.info("grace_search_match_fire", bookable_staff_ids=list(targets))
             async with claim.lock if claim is not None else nullcontext():
                 if claim is not None and claim.won.is_set():
                     return self._sibling_won_result(
@@ -1316,6 +1334,7 @@ class BookingAttempt:
                         shots_fired=local_shots_fired,
                     )
                 fire_result = await self._fire_shots_grace(
+                    court_ids=targets,
                     fired_at_utc=fired_at_utc,
                     start_mono=start_mono,
                     duplicates=duplicates,
@@ -1338,30 +1357,24 @@ class BookingAttempt:
                 self._schedule_terminal_notification(fire_result)
                 return fire_result
             # status == "lost" with all-snv OR transport-only: continue polling.
+            if fire_result.business_code is not None and fire_result.transport_cause is None:
+                rest_until = self._clock.monotonic() + _GRACE_REFUSED_COOLDOWN_S
+                refused_until.update(dict.fromkeys(targets, rest_until))
+                refusals += len(targets)
+                next_shot_at_mono = rest_until
             continue
-
-    def _has_bookable(self, slots: list[TimeSlot], target_almaty: datetime) -> bool:
-        """True если хотя бы один slot матчит наш slot_dt_local и is_bookable."""
-        for slot in slots:
-            if not slot.is_bookable:
-                continue
-            if slot.dt.astimezone(ALMATY) != target_almaty:
-                continue
-            if slot.staff_id is not None and slot.staff_id not in self._config.court_ids:
-                continue
-            return True
-        return False
 
     async def _fire_shots_grace(
         self,
         *,
+        court_ids: tuple[int, ...],
         fired_at_utc: datetime,
         start_mono: float,
         duplicates: list[BookingResponse],
         prearm_ok: bool,
         shots_fired_so_far: int,
     ) -> AttemptResult:
-        """Fan-out create_booking на ВСЕ court_ids с per-shot timeout 5s.
+        """create_booking на переданные свободные courts, per-shot timeout 5s.
 
         Возвращает AttemptResult с status:
           - "won" — хотя бы один shot succeeded
@@ -1396,7 +1409,6 @@ class BookingAttempt:
         # in a parallel local list so we can cancel them after the grace win.
         grace_dup_courts: list[int | None] = []
 
-        court_ids = self._select_active_court_ids()
         for idx, court_id in enumerate(court_ids):
             task = asyncio.create_task(
                 self._shot(idx, court_id, _GRACE_PER_SHOT_TIMEOUT_S),

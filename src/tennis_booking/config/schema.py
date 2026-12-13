@@ -108,7 +108,8 @@ class GracePollingConfig(BaseModel):
 
     После того как обычный T−0..T+10s flow исчерпан и ВСЕ shots вернули
     service_not_available, engine входит в grace mode: периодически
-    опрашивает search/timeslots и стреляет на первый bookable.
+    спрашивает search/staff и стреляет только в свободный корт. interval_s
+    больше 5s engine укорачивает до 5s.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
